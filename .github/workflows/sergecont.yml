@@ -1,0 +1,166 @@
+name: Suporte Sergecont
+
+# Compila o "Suporte Sergecont" (Windows 64 bits), baseado no RustDesk 1.5.4 (AGPL-3.0).
+on:
+  push:
+    branches: [sergecont]
+  workflow_dispatch:
+
+env:
+  LLVM_VERSION: "15.0.6"
+  FLUTTER_VERSION: "3.24.5"
+  RUST_VERSION: "1.75"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+
+jobs:
+  generate-bridge:
+    uses: ./.github/workflows/bridge.yml
+    with:
+      use-cache: false
+
+  windows:
+    needs: [generate-bridge]
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Aplicar a marca Sergecont
+        shell: bash
+        run: |
+          pip3 install pillow
+          cat > marca.py <<'FIM'
+          import re
+          from PIL import Image
+
+          NOME = "Suporte Sergecont"
+
+          def trocar(arquivo, padrao, novo):
+              texto = open(arquivo, encoding="utf-8").read()
+              texto, n = re.subn(padrao, lambda m: novo, texto)
+              if n == 0:
+                  raise SystemExit(f"Nao achei {padrao} em {arquivo}")
+              open(arquivo, "w", encoding="utf-8", newline="").write(texto)
+
+          cfg = "libs/hbb_common/src/config.rs"
+          trocar(cfg, r'RwLock::new\("RustDesk"\.to_owned\(\)\)',
+                 f'RwLock::new("{NOME}".to_owned())')
+          trocar(cfg, r'RENDEZVOUS_SERVERS: &\[&str\] = &\[[^\]]*\];',
+                 'RENDEZVOUS_SERVERS: &[&str] = &["187.53.106.117"];')
+          trocar(cfg, r'RS_PUB_KEY: &str = "[^"]*";',
+                 'RS_PUB_KEY: &str = "kuvceq4NC2Zs5rhJCBCYKa0sKrdPRvACFKVYYVu1NCs=";')
+          # Somente recebe conexoes (o cliente nao controla outros computadores)
+          trocar(cfg, r'HARD_SETTINGS: RwLock<HashMap<String, String>> = Default::default\(\);',
+                 'HARD_SETTINGS: RwLock<HashMap<String, String>> = RwLock::new(HashMap::from([("conn-type".to_owned(), "incoming".to_owned())]));')
+
+          # Nome que o Windows mostra nas propriedades e no pedido de administrador
+          for arquivo in ("flutter/windows/runner/Runner.rc", "libs/portable/Cargo.toml"):
+              texto = open(arquivo, encoding="utf-8").read()
+              texto = re.sub(r'((?:FileDescription|ProductName)"?\s*(?:,|=)\s*")[^"\\]*',
+                             lambda m: m.group(1) + NOME, texto)
+              open(arquivo, "w", encoding="utf-8", newline="").write(texto)
+
+          def quadrado(caminho):
+              img = Image.open(caminho).convert("RGBA")
+              lado = max(img.size)
+              fundo = Image.new("RGBA", (lado, lado), (0, 0, 0, 0))
+              fundo.paste(img, ((lado - img.width) // 2, (lado - img.height) // 2))
+              return fundo
+
+          simbolo = quadrado(".github/workflows/Simbolo.png")
+          tamanhos = [(t, t) for t in (16, 24, 32, 48, 64, 128, 256)]
+          for ico in ("res/icon.ico", "res/tray-icon.ico",
+                      "flutter/windows/runner/resources/app_icon.ico"):
+              simbolo.save(ico, sizes=tamanhos)
+          simbolo.resize((256, 256)).save("flutter/assets/icon.png")
+          logo = Image.open(".github/workflows/Logo.png").convert("RGBA")
+          logo.thumbnail((400, 300))
+          logo.save("flutter/assets/logo.png")
+          print("Marca aplicada")
+          FIM
+          python3 marca.py
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Install flutter
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+
+      - name: Replace engine with rustdesk custom flutter engine
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          mv -Force windows-x64-release/* C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+      - name: Patch flutter
+        shell: bash
+        run: |
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
+          cd $(dirname $(dirname $(which flutter)))
+          git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+
+      - name: Get Flutter packages
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+
+      - name: Install vcpkg dependencies
+        shell: bash
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        run: |
+          $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Build
+        run: |
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          mv ./flutter/build/windows/x64/runner/Release ./rustdesk
+
+      - name: Gerar o arquivo unico
+        shell: bash
+        run: |
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          pip3 install -r requirements.txt
+          python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+          popd
+          mkdir -p ./saida
+          mv ./target/release/rustdesk-portable-packer.exe "./saida/SuporteSergecont-qs.exe"
+
+      - name: Publicar o resultado
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: SuporteSergecont
+          path: saida
+          if-no-files-found: error
